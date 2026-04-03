@@ -1,0 +1,194 @@
+        return None
+    half = total // 2
+    cum = 0
+    split_idx = None
+    for i, p in enumerate(paragraphs):
+        cum += count_chinese_chars(p)
+        if cum >= half:
+            split_idx = i
+            break
+    if split_idx is None or split_idx == 0 or split_idx >= len(paragraphs)-1:
+        split_idx = len(paragraphs) // 2
+    part1 = '\n\n'.join(paragraphs[:split_idx])
+    part2 = '\n\n'.join(paragraphs[split_idx:])
+    return part1, part2
+
+def merge_json_data(data1: dict, data2: dict) -> dict:
+    """合并两个章节部分的 JSON"""
+    # role_list: 按 name 去重
+    roles_map = {}
+    for role in data1.get('role_list', []) + data2.get('role_list', []):
+        name = role['name']
+        if name not in roles_map:
+            roles_map[name] = {'instruct': role['instruct'], 'text': role['text']}
+    merged_role_list = [{'name': n, 'instruct': v['instruct'], 'text': v['text']} for n, v in roles_map.items()]
+
+    # juben: 直接拼接
+    juben = data1.get('juben', '') + '\n' + data2.get('juben', '')
+    juben = juben.strip()
+
+    return {'role_list': merged_role_list, 'juben': juben}
+
+def convert_file(input_path, output_path, config, prompt, logger):
+    """
+    转换单个章节文件（支持自动拆分长章节）。
+    """
+    logger.info(f"处理文件: {input_path}")
+
+    # 读取章节文本
+    with open(input_path, 'r', encoding='utf-8') as f:
+        text = f.read()
+
+    if not text.strip():
+        logger.warning("文件为空，跳过")
+        return False
+
+    full_len = count_chinese_chars(text)
+    logger.info(f"章节字数: {full_len}")
+
+    # === 决定是否拆分 ===
+    if full_len > 3000:
+        logger.info(f"📖 章节过长，启用智能拆分")
+        split_result = split_chapter_text(text, threshold=3000)
+        if split_result:
+            part1_text, part2_text = split_result
+            logger.info(f"拆分: 前段 {count_chinese_chars(part1_text)} 字，后段 {count_chinese_chars(part2_text)} 字")
+
+            # Part1 转换
+            logger.info("--- 转换 Part1 ---")
+            raw1 = call_ollama(prompt, part1_text, config, logger)
+            data1 = extract_json(raw1, logger)
+
+            # Part2 转换
+            logger.info("--- 转换 Part2 ---")
+            raw2 = call_ollama(prompt, part2_text, config, logger)
+            data2 = extract_json(raw2, logger)
+
+            # 合并
+            json_data = merge_json_data(data1, data2)
+        else:
+            logger.warning("拆分失败，回退到全文转换")
+            raw_response = call_ollama(prompt, text, config, logger)
+            json_data = extract_json(raw_response, logger)
+    else:
+        # 全文转换
+        logger.info(f"调用Ollama API (尝试 {config['conversion']['max_retries']})...")
+        raw_response = call_ollama(prompt, text, config, logger)
+        json_data = extract_json(raw_response, logger)
+
+    # 基础验证
+    if 'role_list' not in json_data or 'juben' not in json_data:
+        logger.error("JSON缺少必需字段 role_list 或 juben")
+        return False
+
+    if not isinstance(json_data['role_list'], list) or not isinstance(json_data['juben'], str):
+        logger.error("字段类型错误")
+        return False
+
+    # 保存到输出文件
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, 'w', encoding='utf-8') as f:
+        json.dump(json_data, f, ensure_ascii=False, indent=2)
+    logger.info(f"已保存: {output_path}")
+
+    # 立即进行准确度验证
+    logger.info("--- 准确度验证 ---")
+    val_result = validate_conversion(input_path, output_path, logger)
+    if val_result:
+        cov = val_result['coverage']
+        acts = val_result['actions_preserved']
+        acts_tot = val_result['actions_total']
+        passed = val_result['passed']
+
+        logger.info(f"📊 准确度: {cov:.1f}% | 关键动作: {acts}/{acts_tot} | 结果: {'PASS' if passed else 'CHECK'}")
+
+        if passed:
+            logger.info("✅ 章节验证通过")
+        else:
+            logger.warning("⚠️  章节准确度不足，需要人工检查")
+            # 标记文件以便后续人工审核
+            marker_path = output_path.with_suffix('.json.needs_review')
+            marker_path.touch()
+            logger.warning(f"已标记需要审核: {marker_path}")
+    else:
+        logger.error("❌ 验证过程出错")
+
+    return True
+
+# 批量处理
+def batch_convert(config, prompt, logger):
+    novels_dir = Path(config['paths']['novels_dir'])
+
+    if not novels_dir.exists():
+        logger.error(f"小说目录不存在: {novels_dir}")
+        return
+
+    # 递归获取所有txt文件
+    txt_files = list(novels_dir.rglob("*.txt"))
+    if not txt_files:
+        logger.warning(f"小说目录中没有txt文件: {novels_dir}")
+        return
+
+    # 调试：只处理特定章节（通过环境变量 ONLY_CHAPTER）
+    only_chapter = os.getenv("ONLY_CHAPTER")
+    if only_chapter:
+        txt_files = [f for f in txt_files if only_chapter in str(f)]
+        logger.info(f"ONLY_CHAPTER={only_chapter}, 筛选出 {len(txt_files)} 个文件")
+
+    logger.info(f"发现 {len(txt_files)} 个章节文件，开始转换...")
+
+    success_count = 0
+    fail_count = 0
+
+    for txt_file in sorted(txt_files):
+        # 输出文件：同名 .json，与原文件同目录
+        json_file = txt_file.with_suffix('.json')
+
+        # 如果输出已存在，则跳过
+        if json_file.exists():
+            logger.info(f"输出文件已存在，跳过: {json_file}")
+            continue
+
+        try:
+            if convert_file(txt_file, json_file, config, prompt, logger):
+                success_count += 1
+            else:
+                fail_count += 1
+        except Exception as e:
+            logger.exception(f"处理文件异常: {txt_file}")
+            fail_count += 1
+
+        # 控制请求频率，避免Ollama过载
+        # 避免触发速率限制，在每次请求后暂停
+        time.sleep(5)  #  glac
+
+    logger.info(f"转换完成: 成功 {success_count}，失败 {fail_count}")
+
+def main():
+    base_dir = Path(__file__).parent.parent
+    config_path = Path(__file__).parent / "config.yaml"
+    prompt_path = Path(__file__).parent / "prompt.txt"
+    logs_dir = base_dir / "logs"
+
+    logger = setup_logging(logs_dir)
+    logger.info("=== 小说JSON转换启动 ===")
+
+    try:
+        config = load_config(config_path)
+        prompt = load_prompt(prompt_path)
+
+        # 显示配置摘要
+        logger.info(f"Ollama: {config['ollama']['url']} | Model: {config['ollama']['model']}")
+        logger.info(f"小说目录: {config['paths']['novels_dir']}")
+
+        batch_convert(config, prompt, logger)
+
+    except Exception as e:
+        logger.exception("启动失败")
+        return 1
+
+    logger.info("=== 任务结束 ===")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

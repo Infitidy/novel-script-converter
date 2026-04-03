@@ -1,0 +1,21 @@
+# 配置文件：Ollama 和转换参数
+
+ollama:
+  url: "http://localhost:11434"
+  model: "glm-4.7:cloud"    # 使用的模型名称（本地可用）
+  temperature: 0.3          # 温度参数（降低以减少幻觉，针对第18章）
+  top_p: 0.9
+  num_predict: 48000       # 最大生成token数（扩展以覆盖长章节）
+  timeout: 600             # 请求超时时间（秒，适应云模型）
+
+paths:
+  novels_dir: "input"          # 小说目录：包含 .txt 章文件
+  logs_dir: "logs"
+
+prompt:
+  file: "scripts/prompt_generic.txt"  # prompt 模板文件路径（根据不同小说配置）
+
+conversion:
+  max_retries: 3           # 失败重试次数
+  batch_size: 1            # 批处理大小（当前为1）
+  encoding: "utf-8"        # 文件编码

@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""
+小说JSON转换脚本
+读取input目录中的txt章节文件，调用本地Ollama模型转换为TTS-ready JSON，保存到output目录。
+"""
+
+import os
+import sys
+import json
+import time
+import logging
+import yaml
+import requests
+import re
+from pathlib import Path
+
+# 配置日志
+def setup_logging(logs_dir):
+    log_file = Path(logs_dir) / f"convert_{int(time.time())}.log"
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s [%(levelname)s] %(message)s',
+        handlers=[
+            logging.FileHandler(log_file, encoding='utf-8'),
+            logging.StreamHandler(sys.stdout)
+        ]
+    )
+    return logging.getLogger(__name__)
+
+# 加载配置
+def load_config(config_path):
+    with open(config_path, 'r', encoding='utf-8') as f:
+        config = yaml.safe_load(f)
+    return config
+
+# 加载系统prompt
+def load_prompt(prompt_path):
+    with open(prompt_path, 'r', encoding='utf-8') as f:
+        prompt = f.read().strip()
+    return prompt
+
+# 调用Ollama API
+def call_ollama(prompt, text, config, logger, retries=3):
+    ollama_url = config['ollama']['url'].rstrip('/')
+    model = config['ollama']['model']
+    temperature = config['ollama'].get('temperature', 0.7)
+    top_p = config['ollama'].get('top_p', 0.9)
+    timeout = config['ollama'].get('timeout', 120)
+
+    # 构建消息：系统prompt + 用户输入文本
+    messages = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": text}
+    ]
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": {
+            "temperature": temperature,
+            "top_p": top_p
+        }
+    }
+
+    # 如果配置中有 num_predict，添加到 options
+    if 'num_predict' in config['ollama']:
+        payload['options']['num_predict'] = config['ollama']['num_predict']
+
+    api_endpoint = f"{ollama_url}/api/chat"
+
+    for attempt in range(1, retries + 1):
+        try:
+            logger.info(f"调用Ollama API (尝试 {attempt}/{retries})...")
+            response = requests.post(api_endpoint, json=payload, timeout=timeout)
+            response.raise_for_status()
+            result = response.json()
+            content = result.get('message', {}).get('content', '').strip()
+            logger.info("API调用成功，收到响应")
+            return content
+        except requests.exceptions.RequestException as e:
+            logger.error(f"API请求失败: {e}")
+            # 检查是否为 429 限流错误
+            is_rate_limit = False
+            if hasattr(e, 'response') and e.response is not None:
+                if e.response.status_code == 429:
+                    is_rate_limit = True
+                    # 尝试读取 Retry-After 头（秒）
+                    retry_after = e.response.headers.get('Retry-After')
+                    if retry_after:
+                        try:
+                            wait = int(retry_after) + 2  # 增加缓冲
+                        except ValueError:
+                            wait = 30
+                    else:
+                        wait = 30  # 限流时等待 30 秒
+            if is_rate_limit:
+                logger.warning(f"速率限制 (429)，等待 {wait} 秒后重试...")
+                time.sleep(wait)
+                # 限流情况下不计入重试次数限制，继续重试
+                continue
+            elif attempt < retries:
+                sleep_time = 2 ** attempt
+                logger.info(f"等待 {sleep_time} 秒后重试...")
+                time.sleep(sleep_time)
+            else:
+                logger.error("达到最大重试次数，放弃")
+                raise
+
+# 上下文预热：仅发送系统prompt，不携带章节内容
+def reset_context(prompt, config, logger, retries=3):
+    """发送只包含系统prompt的请求，用于重置模型上下文"""
+    ollama_url = config['ollama']['url'].rstrip('/')
+    model = config['ollama']['model']
+    temperature = 0.7
+    top_p = 0.9
+    timeout = config['ollama'].get('timeout', 120)
+
+    messages = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": "请准备好，接下来将发送小说章节进行转换。"}
+    ]
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": {
+            "temperature": temperature,
+            "top_p": top_p
+        }
+    }
+
+    # 如果配置中有 num_predict，添加到 options
+    if 'num_predict' in config['ollama']:
+        payload['options']['num_predict'] = config['ollama']['num_predict']
+
+    api_endpoint = f"{ollama_url}/api/chat"
+
+    for attempt in range(1, retries + 1):
+        try:
+            logger.info("正在重置模型上下文...")
+            response = requests.post(api_endpoint, json=payload, timeout=timeout)
+            response.raise_for_status()
+            logger.info("上下文重置完成")
+            return True
+        except requests.exceptions.RequestException as e:
+            logger.error(f"上下文重置失败: {e}")
+            if attempt < retries:
+                time.sleep(2)
+            else:
+                logger.error("跳过本次重置，继续后续转换")
+                return False
+
+# 提取和验证JSON
+def extract_json(content, logger):
+    """
+    从模型返回的文本中提取JSON对象。
+    模型应直接输出纯JSON，但可能附带额外的说明文字。
+    """
+    content = content.strip()
+
+    # 保存原始响应到临时文件用于调试
+    debug_file = Path("/tmp") / f"ollama_raw_{int(time.time())}.txt"
+    with open(debug_file, 'w', encoding='utf-8') as f:
+        f.write(content)
+    logger.debug(f"原始响应已保存到: {debug_file}")
+
+    # 如果开头有```json或```，去除代码块标记
+    if content.startswith('```json'):
+        content = content[7:]
+    elif content.startswith('```'):
+        content = content[3:]
+    if content.endswith('```'):
+        content = content[:-3]
+
+    content = content.strip()
+
+    # 尝试解析JSON
+    try:
+        data = json.loads(content)
+        logger.info("成功解析JSON")
+        return data
+    except json.JSONDecodeError as e:
+        logger.error(f"JSON解析失败: {e}")
+        logger.debug(f"内容片断: {content[:500]}")
+        # 尝试修复常见的转义问题：模型可能使用 \角色名: 而不是 \n角色名:
+        # 将所有的 \后面跟非转义字符（不是 n,r,t,b,f,u 等）的情况修复为 \\ 加上那个字符
+        import re
+        # 匹配 \ 后面不是已知转义序列的情况（如 \n, \r, \t, \\", \\, \/, \b, \f, \uXXXX）
+        # 这里简单处理：将 \X（X为任意非十六进制数字和字母的字符，或单独的 \）替换为 \\X
+        def fix_invalid_escape(match):
+            # match.group(0) 是整个匹配（如 \X），group(1) 是捕获的字符
+            full = match.group(0)
+            char = match.group(1) if match.group(1) is not None else ''
+            # 如果 char 是空（匹配到行尾的 \），直接返回 \\\\
+            if not char:
+                return '\\\\'
+            # 如果 char 是换行符，则改为 \\n
+            if char == '\n':
+                return '\\\\n'
+            # 其他情况，都转为 \\ + char
+            return '\\\\' + char
+
+        # 匹配一个反斜杠，后面跟着任意单个字符（但不包括有效的转义序列首字符）
+        # 这里简化：先保护已有的 \\ 和 \u 序列，然后处理其他
+        # 第一步：将 \\ 替换为临时标记
+        temp_marker = '\x00ESCAPED_BACKSLASH\x00'
+        content_protected = content.replace('\\\\', temp_marker)
+
+        # 第二步：修复 \n 为 \\n（确保换行符被正确转义）
+        content_protected = content_protected.replace('\\n', '\\\\n')
+
+        # 第三步：修复其他孤立的 \ 字符（如 \旁、\杨等）
+        # 匹配 \ 后面跟着任意字符（除了 u，因为 \u 是 Unicode 转义）
+        content_fixed = re.sub(r'\\(.?)', fix_invalid_escape, content_protected)
+
+        # 第四步：恢复临时标记
+        content_fixed = content_fixed.replace(temp_marker, '\\\\')
+
+        try:
+            data = json.loads(content_fixed)
+            logger.info("JSON解析成功（修复转义问题后）")
+            # 保存修复后的内容到日志以便验证
+            with open(Path("/tmp") / f"fixed_{int(time.time())}.json", 'w', encoding='utf-8') as f:
+                f.write(content_fixed)
+            logger.debug(f"修复后的JSON已保存到: /tmp/fixed_{int(time.time())}.json")
+            return data
+        except Exception as e2:
+            logger.error(f"修复后仍无法解析JSON: {e2}")
+            logger.debug(f"修复后内容片断: {content_fixed[:500] if 'content_fixed' in locals() else 'N/A'}")
+            raise
+
+# 主转换流程
+def validate_conversion(txt_path: Path, json_path: Path, logger) -> dict:
